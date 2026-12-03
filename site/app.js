@@ -4,6 +4,7 @@ const CDNS = ['https://cdn.jsdelivr.net/npm/', 'https://unpkg.com/'];
 const PDFJS_PKG = 'pdfjs-dist@4.10.38/';
 let CDN = CDNS[0];
 async function importAny(path) {
+  if (window.pdfjsLib) return window.pdfjsLib;
   let err;
   for (const c of CDNS) { try { const m = await import(c + path); CDN = c; return m; } catch (e) { err = e; } }
   throw err;
@@ -182,7 +183,7 @@ function fitTextHeight(o) {
 
 /* ---------------- state ---------------- */
 const S = {
-  fileName: 'document.pdf', base: null, pdf: null,
+  fileName: 'document.pdf', base: null, pdf: null, outline: null,
   pages: [],          // {id, src, view:[x0,y0,x1,y1], rot, w, h}
   objects: {},        // pageId -> [obj]
   images: {},         // imageId -> {bytes, mime, url, w, h}
@@ -268,13 +269,14 @@ async function openBytes(bytes, name) {
   };
   const pdf = await task.promise;
   S.pdf = pdf; S.base = bytes; S.fileName = name || 'document.pdf';
-  S.pages = []; S.objects = {}; S.images = {}; S.sel = null; S.editing = null;
+  S.pages = []; S.objects = {}; S.images = {}; S.outline = null; S.sel = null; S.editing = null;
   for (let i = 0; i < pdf.numPages; i++) {
     const pg = await pdf.getPage(i + 1);
     const view = pg.view.slice(), rot = pg.rotate || 0;
     const [w, h] = sizeFromView(view, rot);
     S.pages.push({ id: 'p' + uid(), src: i, view, rot, w, h });
   }
+  S.outline = await extractOutline(pdf);
   H.stack = []; H.idx = -1; commit(); S.dirty = false;
   document.body.classList.remove('no-doc');
   $('#landing').hidden = true; $('#editor').hidden = false;
@@ -975,6 +977,183 @@ function objAction(act, o) {
 }
 
 /* ---------------- export: bake edits into a real PDF ---------------- */
+async function extractOutline(pdf) {
+  if (!pdf || typeof pdf.getOutline !== 'function') return null;
+  let raw;
+  try { raw = await pdf.getOutline(); } catch (e) { console.warn('outline', e); return null; }
+  if (!raw || !raw.length) return null;
+
+  async function resolveDest(dest) {
+    let arr = dest;
+    if (typeof arr === 'string') {
+      try { arr = await pdf.getDestination(arr); } catch (e) { return null; }
+    }
+    if (!Array.isArray(arr) || !arr.length) return null;
+    const pageRef = arr[0];
+    let srcPageIndex = null;
+    if (typeof pageRef === 'number' && Number.isInteger(pageRef)) {
+      srcPageIndex = pageRef;
+    } else if (pageRef && typeof pdf.getPageIndex === 'function') {
+      try { srcPageIndex = await pdf.getPageIndex(pageRef); } catch (e) { return null; }
+    }
+    if (!Number.isInteger(srcPageIndex) || srcPageIndex < 0) return null;
+
+    const rawType = arr[1];
+    const destType = typeof rawType === 'string' ? rawType : (rawType && rawType.name) ? rawType.name : 'Fit';
+    const destArgs = arr.slice(2).map(v => (typeof v === 'number' && Number.isFinite(v)) ? v : null);
+    return { srcPageIndex, destType, destArgs };
+  }
+
+  async function convert(list) {
+    const out = [];
+    for (const item of list || []) {
+      if (!item) continue;
+      const resolved = item.dest ? await resolveDest(item.dest) : null;
+      const items = item.items && item.items.length ? await convert(item.items) : [];
+      let color = null;
+      if (item.color && item.color.length >= 3) {
+        const [r, g, b] = item.color;
+        if (r || g || b) {
+          const isBytes = ArrayBuffer.isView(item.color) || r > 1 || g > 1 || b > 1;
+          color = isBytes ? [r / 255, g / 255, b / 255] : [r, g, b];
+        }
+      }
+      out.push({
+        title: typeof item.title === 'string' ? item.title : String(item.title ?? ''),
+        bold: !!item.bold,
+        italic: !!item.italic,
+        color,
+        srcPageIndex: resolved ? resolved.srcPageIndex : null,
+        destType: resolved ? resolved.destType : 'Fit',
+        destArgs: resolved ? resolved.destArgs : [],
+        items,
+      });
+    }
+    return out;
+  }
+
+  const items = await convert(raw);
+  return items.length ? items : null;
+}
+
+function remapOutline(items, pages) {
+  if (!Array.isArray(items) || !items.length || !Array.isArray(pages) || !pages.length) return [];
+  const srcToOut = new Map();
+  for (let i = 0; i < pages.length; i++) {
+    const src = pages[i] && pages[i].src;
+    if (Number.isInteger(src) && src >= 0 && !srcToOut.has(src)) srcToOut.set(src, i);
+  }
+
+  function walk(list) {
+    const res = [];
+    for (const item of list || []) {
+      if (!item) continue;
+      const children = walk(item.items);
+      const hasSrc = Number.isInteger(item.srcPageIndex) && item.srcPageIndex >= 0;
+      const outPageIndex = hasSrc && srcToOut.has(item.srcPageIndex) ? srcToOut.get(item.srcPageIndex) : null;
+
+      if (outPageIndex !== null) {
+        res.push({
+          title: item.title || '',
+          bold: !!item.bold,
+          italic: !!item.italic,
+          color: item.color ? item.color.slice(0, 3) : null,
+          outPageIndex,
+          destType: item.destType || 'Fit',
+          destArgs: Array.isArray(item.destArgs) ? item.destArgs.slice() : [],
+          items: children,
+        });
+      } else if (children.length) {
+        if (hasSrc) {
+          res.push(...children);
+        } else {
+          res.push({
+            title: item.title || '',
+            bold: !!item.bold,
+            italic: !!item.italic,
+            color: item.color ? item.color.slice(0, 3) : null,
+            outPageIndex: null,
+            destType: null,
+            destArgs: [],
+            items: children,
+          });
+        }
+      }
+    }
+    return res;
+  }
+
+  return walk(items);
+}
+
+function buildOutlines(out, items, pdfLib = PDFLib) {
+  if (!out || !Array.isArray(items) || !items.length) return null;
+  const { PDFDict, PDFName, PDFArray, PDFNumber, PDFHexString, PDFNull } = pdfLib;
+  const ctx = out.context;
+  const pages = out.getPages();
+
+  const rootDict = PDFDict.withContext(ctx);
+  rootDict.set(PDFName.of('Type'), PDFName.of('Outlines'));
+  const rootRef = ctx.register(rootDict);
+
+  function createNodes(list, parentRef) {
+    const entries = [];
+    for (const item of list) {
+      const dict = PDFDict.withContext(ctx);
+      dict.set(PDFName.of('Title'), PDFHexString.fromText(item.title || ''));
+      dict.set(PDFName.of('Parent'), parentRef);
+
+      if (Number.isInteger(item.outPageIndex) && pages[item.outPageIndex]) {
+        const dest = PDFArray.withContext(ctx);
+        dest.push(pages[item.outPageIndex].ref);
+        dest.push(PDFName.of(item.destType || 'Fit'));
+        for (const arg of item.destArgs || []) {
+          dest.push(typeof arg === 'number' && Number.isFinite(arg) ? PDFNumber.of(arg) : PDFNull);
+        }
+        dict.set(PDFName.of('Dest'), dest);
+      }
+
+      const flags = (item.italic ? 1 : 0) | (item.bold ? 2 : 0);
+      if (flags > 0) dict.set(PDFName.of('F'), PDFNumber.of(flags));
+
+      if (Array.isArray(item.color) && item.color.length >= 3) {
+        const c = PDFArray.withContext(ctx);
+        for (let i = 0; i < 3; i++) c.push(PDFNumber.of(item.color[i]));
+        dict.set(PDFName.of('C'), c);
+      }
+
+      const ref = ctx.register(dict);
+      let descendantCount = 0;
+      if (item.items && item.items.length) {
+        const childRes = createNodes(item.items, ref);
+        dict.set(PDFName.of('First'), childRes.first);
+        dict.set(PDFName.of('Last'), childRes.last);
+        dict.set(PDFName.of('Count'), PDFNumber.of(childRes.total));
+        descendantCount = childRes.total;
+      }
+      entries.push({ dict, ref, total: 1 + descendantCount });
+    }
+
+    for (let i = 0; i < entries.length; i++) {
+      if (i > 0) entries[i].dict.set(PDFName.of('Prev'), entries[i - 1].ref);
+      if (i < entries.length - 1) entries[i].dict.set(PDFName.of('Next'), entries[i + 1].ref);
+    }
+
+    return {
+      first: entries[0].ref,
+      last: entries[entries.length - 1].ref,
+      total: entries.reduce((sum, e) => sum + e.total, 0),
+    };
+  }
+
+  const top = createNodes(items, rootRef);
+  rootDict.set(PDFName.of('First'), top.first);
+  rootDict.set(PDFName.of('Last'), top.last);
+  rootDict.set(PDFName.of('Count'), PDFNumber.of(top.total));
+  out.catalog.set(PDFName.of('Outlines'), rootRef);
+  return rootRef;
+}
+
 let fontkitPromise;
 function loadFontkit() {
   fontkitPromise ||= loadScript('@pdf-lib/fontkit@1.1.1/dist/fontkit.umd.min.js', 'fontkit').catch(e => { fontkitPromise = null; throw e; });
@@ -1000,7 +1179,7 @@ async function buildPdf() {
   let src = null, flatten = false;
   try { src = await PDFDocument.load(S.base, { ignoreEncryption: true, updateMetadata: false }); if (src.isEncrypted) flatten = true; }
   catch (e) { console.warn('PDF structure not editable, flattening pages', e); flatten = true; }
-  let out; const views = [];
+  let out; const views = []; let preserveOutlines = false;
   if (!flatten) {
     const n = src.getPageCount();
     const identity = S.pages.length === n && S.pages.every((p, i) => p.src === i);
@@ -1011,6 +1190,7 @@ async function buildPdf() {
       const copied = idx.length ? await out.copyPages(src, idx) : [];
       let k = 0;
       for (const p of S.pages) { if (p.src >= 0) out.addPage(copied[k++]); else out.addPage([p.view[2] - p.view[0], p.view[3] - p.view[1]]); views.push(p.view); }
+      preserveOutlines = true;
     }
   } else { // encrypted or damaged files: keep each original page as a high-resolution picture
     out = await PDFDocument.create();
@@ -1020,6 +1200,7 @@ async function buildPdf() {
       if (p.src >= 0) { const jpg = await out.embedJpg(await renderPageJpeg(p, 2.5)); pg.drawImage(jpg, { x: 0, y: 0, width: w, height: h }); }
       views.push([0, 0, w, h]);
     }
+    preserveOutlines = true;
   }
   const fontCache = {}, imgCache = {};
   const getFont = async (key, v) => {
@@ -1074,6 +1255,11 @@ async function buildPdf() {
         });
       }
     }
+  }
+  if (preserveOutlines) {
+    const rawOutline = S.outline !== undefined ? S.outline : await extractOutline(S.pdf);
+    const remapped = remapOutline(rawOutline, S.pages);
+    if (remapped.length) buildOutlines(out, remapped, PDFLib);
   }
   out.setProducer('PDF Studio (in-browser)');
   return await out.save();
@@ -1267,6 +1453,6 @@ function boot() {
   bind();
   libReady.then(initStdMetrics).catch(e => console.warn('metrics', e));
   for (const k of ['Helvetica', 'Times', 'Courier']) for (const v of ['r', 'b', 'i', 'bi']) ensureFace(k, v);
-  window.__pdfStudio = { S, buildPdf, openBytes, makeSample, setTool, setZoom, wrapText }; // handy for testing
+  window.__pdfStudio = { S, buildPdf, openBytes, makeSample, setTool, setZoom, wrapText, extractOutline, remapOutline, buildOutlines }; // handy for testing
 }
 boot();
