@@ -106,3 +106,26 @@ test('segmentRuns isolates Indic runs from Latin/other text for clean PDF shapin
     ]
   );
 });
+
+
+test('wrapText measures mixed-script text with the same per-script font runs used for export', () => {
+  const ctx = extractHelpers();
+  const measured = [];
+  ctx.PAD = 2;
+  ctx.textWidth = (text, key, variant, size) => {
+    measured.push({ text, key, variant, size });
+    return text.length;
+  };
+
+  const wrapStart = js.indexOf('function wrapText(o) {');
+  const wrapEnd = js.indexOf('function fitTextHeight(o)', wrapStart);
+  assert.ok(wrapStart !== -1 && wrapEnd > wrapStart, 'could not locate wrapText()');
+  vm.runInContext(js.slice(wrapStart, wrapEnd), ctx);
+
+  ctx.wrapText({ font: 'Helvetica', text: 'Hello नमस्ते', size: 12, w: 500 });
+
+  assert.ok(measured.some(run => run.key === 'Helvetica' && run.text === 'Hello '),
+    'Latin run should be measured with the selected Latin font');
+  assert.ok(measured.some(run => run.key === 'Noto Sans Devanagari' && run.text === 'नमस्ते'),
+    'Devanagari run should be measured with Noto Sans Devanagari');
+});
