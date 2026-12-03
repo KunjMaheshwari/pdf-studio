@@ -108,6 +108,50 @@ function winAnsiOK(t) {
 }
 // Standard PDF fonts only cover Western characters; switch to Lato (which has ₹ and more) when needed.
 const effKey = o => (FONTS[o.font]?.std && !winAnsiOK(o.text || '')) ? 'Lato' : (FONTS[o.font] ? o.font : 'Helvetica');
+function isValidSfnt(bytes) {
+  if (!bytes || bytes.length < 4) return false;
+  const b0 = bytes[0], b1 = bytes[1], b2 = bytes[2], b3 = bytes[3];
+  return (b0 === 0x00 && b1 === 0x01 && b2 === 0x00 && b3 === 0x00) || // TrueType / OpenType glyf
+    (b0 === 0x4f && b1 === 0x54 && b2 === 0x54 && b3 === 0x4f) ||      // OTTO (OpenType CFF)
+    (b0 === 0x74 && b1 === 0x72 && b2 === 0x75 && b3 === 0x65);        // true (Apple TrueType)
+}
+function shouldUseOrigFont(o) {
+  if (!o || !o.origFontKey || !S.embeddedFonts?.[o.origFontKey]) return false;
+  if (o.matchedFont && o.font !== o.matchedFont) return false;
+  if (o.matchedBold !== undefined && !!o.bold !== !!o.matchedBold) return false;
+  if (o.matchedItalic !== undefined && !!o.italic !== !!o.matchedItalic) return false;
+  return true;
+}
+function cssFamilyFor(o, key) {
+  if (shouldUseOrigFont(o) && S.embeddedFonts[o.origFontKey]?.face?.status === 'loaded') {
+    return `"pe-orig-${o.origFontKey}", ${cssFamily(key)}`;
+  }
+  return cssFamily(key);
+}
+function fontCoversText(font, text) {
+  if (!font) return false;
+  try {
+    if (typeof font.getCharacterSet === 'function') {
+      const chars = font.getCharacterSet();
+      if (Array.isArray(chars)) {
+        const set = new Set(chars);
+        for (const ch of (text || '')) {
+          const cp = ch.codePointAt(0);
+          if (cp === 10 || cp === 13 || cp === 9) continue;
+          if (!set.has(cp)) return false;
+        }
+      }
+    }
+    for (const ln of (text || '').split(/\r?\n/)) {
+      if (!ln) continue;
+      if (typeof font.encodeText === 'function') font.encodeText(ln);
+      if (typeof font.widthOfTextAtSize === 'function') font.widthOfTextAtSize(ln, 12);
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
 
 let stdMetrics = null; // pdf-lib standard fonts, for exact widths
 async function initStdMetrics() {
@@ -186,6 +230,7 @@ const S = {
   pages: [],          // {id, src, view:[x0,y0,x1,y1], rot, w, h}
   objects: {},        // pageId -> [obj]
   images: {},         // imageId -> {bytes, mime, url, w, h}
+  embeddedFonts: {},  // origFontKey -> {bytes, name, face}
   zoom: 1, tool: 'select', sel: null, editing: null, dirty: false, curPage: 0,
   style: { font: 'Helvetica', size: 16, color: '#111827', bold: false, italic: false, underline: false, align: 'left', bg: null,
            fill: '#ffffff', stroke: '#e11d48', strokeW: 2, rectFill: null, opacity: 1, hl: '#fde047', pen: '#1d4ed8', penW: 3 },
@@ -268,7 +313,10 @@ async function openBytes(bytes, name) {
   };
   const pdf = await task.promise;
   S.pdf = pdf; S.base = bytes; S.fileName = name || 'document.pdf';
-  S.pages = []; S.objects = {}; S.images = {}; S.sel = null; S.editing = null;
+  if (document.fonts) {
+    for (const ef of Object.values(S.embeddedFonts || {})) if (ef.face) try { document.fonts.delete(ef.face); } catch (e) {}
+  }
+  S.pages = []; S.objects = {}; S.images = {}; S.embeddedFonts = {}; S.sel = null; S.editing = null;
   for (let i = 0; i < pdf.numPages; i++) {
     const pg = await pdf.getPage(i + 1);
     const view = pg.view.slice(), rot = pg.rotate || 0;
@@ -477,7 +525,7 @@ function styleObj(e, o) {
     const key = effKey(o), v = variantOf(o, key);
     const c = e.querySelector('.tcontent');
     const [w, s] = VARIANT_CSS[v];
-    Object.assign(c.style, { fontFamily: cssFamily(key), fontSize: o.size + 'px', fontWeight: w, fontStyle: s, color: o.color,
+    Object.assign(c.style, { fontFamily: cssFamilyFor(o, key), fontSize: o.size + 'px', fontWeight: w, fontStyle: s, color: o.color,
       lineHeight: (o.size * LH) + 'px', padding: PAD + 'px', textAlign: o.align, textDecoration: o.underline ? 'underline' : 'none',
       background: o.bg || 'transparent', whiteSpace: (S.editing === o.id && !o.autoW) ? 'pre-wrap' : 'pre' });
     if (S.editing !== o.id) {
@@ -548,7 +596,7 @@ function enterEdit(o, cx, cy) {
     let t = c.innerText; if (c.lastChild && c.lastChild.nodeName === 'BR') t = t.replace(/\n$/, '');
     o.text = t.replace(/\u00a0/g, ' ');
     fitTextHeight(o); e.style.height = o.h + 'px'; e.style.width = o.w + 'px';
-    c.style.fontFamily = cssFamily(effKey(o));
+    c.style.fontFamily = cssFamilyFor(o, effKey(o));
   };
   c.onblur = () => setTimeout(() => {
     const a = document.activeElement;
@@ -757,8 +805,9 @@ async function buildTextItems(pid) {
     if (Math.abs(tx[1]) > 0.01 || Math.abs(tx[2]) > 0.01 || tx[0] <= 0) return; // horizontal text only
     const fh = Math.hypot(tx[2], tx[3]) || Math.abs(tx[3]); if (fh < 2) return;
     const st = tc.styles[it.fontName] || {};
-    const asc = clamp(st.ascent || 0.8, 0.7, 1.1), desc = clamp(-(st.descent ?? -0.2), 0.18, 0.4);
-    const item = { i, str: it.str, x: tx[4], base: tx[5], top: tx[5] - fh * asc, h: fh * (asc + desc), w: it.width, size: fh, fontName: it.fontName, family: st.fontFamily || '' };
+    const asc = clamp(typeof st.ascent === 'number' && st.ascent > 0 ? st.ascent : 0.8, 0.6, 1.15);
+    const desc = clamp(typeof st.descent === 'number' ? Math.abs(st.descent) : 0.2, 0.14, 0.42);
+    const item = { i, str: it.str, x: tx[4], base: tx[5], top: tx[5] - fh * asc, h: fh * (asc + desc), w: it.width, size: fh, fontName: it.fontName, family: st.fontFamily || '', asc, desc };
     pe.items[i] = item;
     const d = document.createElement('div'); d.className = 'titem'; d.dataset.i = i; d.title = 'Tap to edit this text';
     Object.assign(d.style, { left: item.x + 'px', top: item.top + 'px', width: Math.max(item.w, 4) + 'px', height: item.h + 'px' });
@@ -789,25 +838,52 @@ function sampleColors(pid, box) {
   } catch (e) { return fallback; }
 }
 function guessFont(name) {
-  const n = (name || '').toLowerCase();
+  const clean = (name || '').replace(/(^|\s)[A-Z]{6}\+/g, '$1');
+  const n = clean.toLowerCase();
   let font = 'Helvetica';
-  if (/times|serif|georgia|garamond|cambria|minion|roman|book/.test(n) && !/sans/.test(n)) font = 'Times';
-  if (/courier|mono|consol/.test(n)) font = 'Courier';
   if (/poppins/.test(n)) font = 'Poppins';
-  if (/lato/.test(n)) font = 'Lato';
-  return { font, bold: /bold|black|heavy|semibold|demi/.test(n), italic: /italic|oblique/.test(n) };
+  else if (/lato/.test(n)) font = 'Lato';
+  else if (/pacifico/.test(n)) font = 'Pacifico';
+  else if (/great\s*vibes|brush|script/.test(n)) font = 'Great Vibes';
+  else if (/courier|mono|consol|menlo|fira\s*code|inconsolata/.test(n)) font = 'Courier';
+  else if (/times|georgia|garamond|cambria|minion|palatino|baskerville|roman|book/.test(n) || /(^|[\s,_])serif\b/.test(n)) font = 'Times';
+  else if (/arial|helvetica|calibri|segoe|roboto|inter|noto\s*sans|open\s*sans|sans/.test(n)) font = 'Helvetica';
+  const bold = /bold|black|heavy|semibold|demi|medi|(?:^|[-_,\s])bd(?:$|[-_,\s]|it)/.test(n);
+  const italic = /italic|oblique|slanted|(?:^|[-_,\s]|bold|bd)it(?:$|[-_,\s])/.test(n);
+  return { font, bold, italic };
 }
 async function replaceTextItem(pid, i) {
   const pe = pageEls.get(pid); const it = pe?.items?.[i]; if (!it) return;
-  let name = it.family;
+  let name = it.family, origFontKey = null;
   try { // stays synchronous where possible so the phone keyboard opens on the same tap
     const pg = pe.pdfPage;
-    if (pg && pg.commonObjs.has(it.fontName)) { const f = pg.commonObjs.get(it.fontName); name += ' ' + (f.name || '') + (f.bold ? ' bold' : '') + (f.italic ? ' italic' : '') + (f.isSerifFont ? ' serif' : '') + (f.isMonospace ? ' mono' : ''); }
+    if (pg && pg.commonObjs.has(it.fontName)) {
+      const f = pg.commonObjs.get(it.fontName);
+      name += ' ' + (f.name || '') + (f.bold ? ' bold' : '') + (f.italic ? ' italic' : '') + (f.isSerifFont ? ' serif' : '') + (f.isMonospace ? ' mono' : '');
+      const raw = f.data instanceof Uint8Array ? f.data : (f.data?.buffer ? new Uint8Array(f.data) : null);
+      if (isValidSfnt(raw)) {
+        const cleanKey = ((f.name || it.fontName).replace(/^[A-Z]{6}\+/, '') + '_' + it.fontName).replace(/[^a-zA-Z0-9_-]/g, '_');
+        origFontKey = cleanKey;
+        if (!S.embeddedFonts[cleanKey]) {
+          const copy = raw.slice();
+          const entry = { bytes: copy, name: f.name || it.fontName, face: null };
+          if ('FontFace' in window && document.fonts) {
+            try {
+              const face = new FontFace(`pe-orig-${cleanKey}`, copy);
+              document.fonts.add(face);
+              face.load().catch(() => {});
+              entry.face = face;
+            } catch (e) {}
+          }
+          S.embeddedFonts[cleanKey] = entry;
+        }
+      }
+    }
   } catch (e) {}
   const cover = { x: it.x - 1.5, y: it.top - 1, w: it.w + 3, h: it.h + 2 };
   const col = sampleColors(pid, cover);
   const g = guessFont(name);
-  const o = { type: 'text', text: it.str, font: g.font, size: Math.round(it.size * 10) / 10, color: col.fg, bold: g.bold, italic: g.italic, underline: false, align: 'left', bg: null, x: 0, y: 0, w: 10, autoW: true };
+  const o = { type: 'text', text: it.str, font: g.font, matchedFont: g.font, matchedBold: g.bold, matchedItalic: g.italic, origFontKey, size: Math.round(it.size * 10) / 10, color: col.fg, bold: g.bold, italic: g.italic, underline: false, align: 'left', bg: null, x: 0, y: 0, w: 10, autoW: true };
   const key = effKey(o), v = variantOf(o, key);
   if (faces[key + '|' + v] && faces[key + '|' + v].status !== 'loaded') await ensureFace(key, v);
   o.x = it.x - PAD;
@@ -1021,13 +1097,27 @@ async function buildPdf() {
       views.push([0, 0, w, h]);
     }
   }
-  const fontCache = {}, imgCache = {};
+  const fontCache = {}, origFontCache = {}, imgCache = {};
   const getFont = async (key, v) => {
     const ck = key + '|' + v; if (fontCache[ck]) return fontCache[ck];
     const F = FONTS[key];
     if (F.std) fontCache[ck] = await out.embedFont(F.std[v] || F.std.r);
     else { out.registerFontkit(await loadFontkit()); fontCache[ck] = await out.embedFont(await fontBytes(F.files[v] || F.files.r), { subset: true }); }
     return fontCache[ck];
+  };
+  const tryOrigFont = async o => {
+    if (!shouldUseOrigFont(o)) return null;
+    const ok = o.origFontKey;
+    if (!(ok in origFontCache)) {
+      try {
+        out.registerFontkit(await loadFontkit());
+        origFontCache[ok] = await out.embedFont(S.embeddedFonts[ok].bytes, { subset: true });
+      } catch (e) {
+        origFontCache[ok] = null;
+      }
+    }
+    const f = origFontCache[ok];
+    return (f && fontCoversText(f, o.text)) ? f : null;
   };
   const getImg = async id => {
     if (imgCache[id]) return imgCache[id];
@@ -1058,10 +1148,13 @@ async function buildPdf() {
       } else if (o.type === 'text') {
         if (!o.text || !o.text.trim()) continue;
         const key = effKey(o), v = variantOf(o, key);
-        await ensureFace(key, v);
+        let font = await tryOrigFont(o);
+        if (!font) {
+          await ensureFace(key, v);
+          font = await getFont(key, v);
+        }
         fitTextHeight(o);
         if (o.bg) pg.drawRectangle({ ...at(o.x, o.y + o.h), width: o.w, height: o.h, rotate: R, color: hexToRgb(o.bg) });
-        const font = await getFont(key, v);
         const lines = wrapText(o); const L = o.size * LH; const inner = o.w - 2 * PAD;
         const bo = baselineOffset(o, key, v); const color = hexToRgb(o.color);
         lines.forEach((ln, li) => {
@@ -1267,6 +1360,6 @@ function boot() {
   bind();
   libReady.then(initStdMetrics).catch(e => console.warn('metrics', e));
   for (const k of ['Helvetica', 'Times', 'Courier']) for (const v of ['r', 'b', 'i', 'bi']) ensureFace(k, v);
-  window.__pdfStudio = { S, buildPdf, openBytes, makeSample, setTool, setZoom, wrapText }; // handy for testing
+  window.__pdfStudio = { S, buildPdf, openBytes, makeSample, setTool, setZoom, wrapText, guessFont, isValidSfnt, fontCoversText, shouldUseOrigFont, effKey }; // handy for testing
 }
 boot();
