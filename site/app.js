@@ -1262,9 +1262,26 @@ function bind() {
   try { if (navigator.canShare && navigator.canShare({ files: [new File([new Uint8Array([37])], 'x.pdf', { type: 'application/pdf' })] })) $('#btnShare').hidden = false; } catch (e) {}
 }
 
+function registerPwa() {
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+  if ('launchQueue' in window && typeof window.launchQueue.setConsumer === 'function') {
+    window.launchQueue.setConsumer((launchParams) => {
+      const handle = launchParams?.files?.[0];
+      if (!handle) return;
+      Promise.all([pdfReady, libReady])
+        .then(() => handle.getFile())
+        .then((file) => openFile(file))
+        .catch((e) => console.warn('launchQueue', e));
+    });
+  }
+}
+
 function boot() {
   registerFaces();
   bind();
+  registerPwa();
   libReady.then(initStdMetrics).catch(e => console.warn('metrics', e));
   for (const k of ['Helvetica', 'Times', 'Courier']) for (const v of ['r', 'b', 'i', 'bi']) ensureFace(k, v);
   window.__pdfStudio = { S, buildPdf, openBytes, makeSample, setTool, setZoom, wrapText }; // handy for testing
