@@ -198,9 +198,11 @@ function baselineOffset(o, key, v) { // from the top of a line box to its baseli
   return (LH - (a + d)) / 2 * o.size + a * o.size;
 }
 function wrapText(o) {
-  const key = effKey(o), v = variantOf(o, key), size = o.size;
+  const size = o.size;
   const maxW = Math.max(o.w - 2 * PAD, size * 0.8);
-  const W = s => textWidth(s, key, v, size);
+  // Measure each script with the same font runs used by buildPdf() during export.
+  const W = s => segmentRuns(s, o).reduce((sum, run) =>
+    sum + textWidth(run.text, run.key, variantOf(o, run.key), size), 0);
   const out = [];
   const paras = (o.text || '').replace(/\t/g, '    ').replace(/\r/g, '').split('\n');
   for (const para of paras) {
