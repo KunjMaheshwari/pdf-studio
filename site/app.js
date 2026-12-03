@@ -308,6 +308,9 @@ function buildPages() {
     layer.append(tlayer); el.append(layer, num); wrap.append(el);
     pageEls.set(p.id, { el, layer, tlayer, canvas: null, renderedZoom: 0, task: null, visible: false, tbuilt: false });
     layer.addEventListener('pointerdown', onLayerDown);
+    layer.addEventListener('touchstart', e => {
+      if (e.touches.length === 1 && (CREATE_TOOLS.includes(S.tool) || e.target.closest('.h'))) e.preventDefault();
+    }, { passive: false });
     layer.addEventListener('click', onLayerClick);
     io.observe(el);
   });
@@ -519,6 +522,18 @@ function select(id) {
   renderProps();
 }
 function deselect() { if (S.editing) finishEdit(); if (S.sel) select(null); }
+function keepEditingVisible() {
+  if (!S.editing || !isPhone()) return;
+  const e = document.querySelector(`.obj[data-id="${S.editing}"]`);
+  if (!e) return;
+  const v = $('#viewer'), vr = v.getBoundingClientRect(), r = e.getBoundingClientRect();
+  const sheet = $('#props').getBoundingClientRect();
+  const vv = window.visualViewport;
+  const vvBottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
+  const limit = Math.min(vr.bottom, sheet.height ? sheet.top : 1e9, vvBottom) - 16;
+  if (r.bottom > limit) v.scrollBy({ top: r.bottom - limit + 40, behavior: 'smooth' });
+  else if (r.top < vr.top + 50) v.scrollBy({ top: r.top - vr.top - 60, behavior: 'smooth' });
+}
 function enterEdit(o, cx, cy) {
   if (o.type !== 'text') return;
   if (S.editing && S.editing !== o.id) finishEdit();
@@ -538,12 +553,7 @@ function enterEdit(o, cx, cy) {
     if (r && c.contains(r.startContainer)) { const s = getSelection(); s.removeAllRanges(); s.addRange(r); placed = true; }
   }
   if (!placed) { const r = document.createRange(); r.selectNodeContents(c); r.collapse(false); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
-  if (isPhone()) setTimeout(() => {
-    const v = $('#viewer'), r = e.getBoundingClientRect(), sheet = $('#props').getBoundingClientRect();
-    const limit = Math.min(v.getBoundingClientRect().bottom, sheet.height ? sheet.top : 1e9) - 16;
-    if (r.bottom > limit) v.scrollBy({ top: r.bottom - limit + 40, behavior: 'smooth' });
-    else if (r.top < v.getBoundingClientRect().top + 50) v.scrollBy({ top: r.top - v.getBoundingClientRect().top - 60, behavior: 'smooth' });
-  }, 60);
+  if (isPhone()) setTimeout(keepEditingVisible, 60);
   c.oninput = () => {
     let t = c.innerText; if (c.lastChild && c.lastChild.nodeName === 'BR') t = t.replace(/\n$/, '');
     o.text = t.replace(/\u00a0/g, ' ');
@@ -645,10 +655,20 @@ function onLayerClick(ev) {
     pendingImage = { pid, x: pt.x, y: pt.y }; $('#fileImg').click();
   }
 }
-function trackPointer(ev, onMove, onUp) {
+let cancelPointer = null;
+function trackPointer(ev, onMove, onUp, onCancel) {
+  if (cancelPointer) cancelPointer();
   const id = ev.pointerId;
+  const cleanup = () => {
+    window.removeEventListener('pointermove', mv);
+    window.removeEventListener('pointerup', up);
+    window.removeEventListener('pointercancel', up);
+    if (cancelPointer === abort) cancelPointer = null;
+  };
   const mv = e => { if (e.pointerId === id) { e.preventDefault(); onMove(e); } };
-  const up = e => { if (e.pointerId !== id) return; window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); window.removeEventListener('pointercancel', up); onUp(e); };
+  const up = e => { if (e.pointerId !== id) return; cleanup(); onUp(e); };
+  const abort = () => { cleanup(); if (onCancel) onCancel(); };
+  cancelPointer = abort;
   window.addEventListener('pointermove', mv, { passive: false }); window.addEventListener('pointerup', up); window.addEventListener('pointercancel', up);
 }
 function startMove(ev, layer, id, wasSelected) {
@@ -664,6 +684,8 @@ function startMove(ev, layer, id, wasSelected) {
   }, up => {
     if (moved) { commit(); refreshObj(o); }
     else if (wasSelected && o.type === 'text' && up.type === 'pointerup') enterEdit(o, up.clientX, up.clientY);
+  }, () => {
+    o.x = x0; o.y = y0; e.style.left = o.x + 'px'; e.style.top = o.y + 'px';
   });
 }
 function startResize(ev, layer, id, dir) {
@@ -684,7 +706,7 @@ function startResize(ev, layer, id, dir) {
     o.x = x; o.w = w;
     if (o.type === 'text') o.autoW = false; else { o.y = y; o.h = h; }
     styleObj(e, o);
-  }, () => { commit(); refreshObj(o); });
+  }, () => { commit(); refreshObj(o); }, () => { Object.assign(o, s); styleObj(e, o); });
 }
 function startBox(ev, layer, pid) {
   const p0 = toPt(ev, layer); const d = document.createElement('div'); d.className = 'draft'; layer.append(d);
@@ -707,7 +729,7 @@ function startBox(ev, layer, pid) {
       stroke: tool === 'rect' ? st.stroke : null, strokeW: tool === 'rect' ? st.strokeW : 0,
       opacity: tool === 'highlight' ? 0.45 : (tool === 'rect' ? st.opacity : 1) };
     addObj(pid, o, { sel: false }); commit();
-  });
+  }, () => d.remove());
 }
 function startDraw(ev, layer, pid) {
   const pts = [toPt(ev, layer)];
@@ -735,7 +757,7 @@ function startDraw(ev, layer, pid) {
     const o = { type: 'draw', x: minX, y: minY, w, h, color: S.style.pen, width: S.style.penW, opacity: 1,
       pts: pts.map(q => [+((q.x - minX) / w).toFixed(4), +((q.y - minY) / h).toFixed(4)]) };
     addObj(pid, o, { sel: false }); commit();
-  });
+  }, () => svg.remove());
 }
 
 /* ---------------- edit existing text ---------------- */
@@ -797,10 +819,10 @@ function guessFont(name) {
   if (/lato/.test(n)) font = 'Lato';
   return { font, bold: /bold|black|heavy|semibold|demi/.test(n), italic: /italic|oblique/.test(n) };
 }
-async function replaceTextItem(pid, i) {
+function replaceTextItem(pid, i) {
   const pe = pageEls.get(pid); const it = pe?.items?.[i]; if (!it) return;
   let name = it.family;
-  try { // stays synchronous where possible so the phone keyboard opens on the same tap
+  try { // stays synchronous so the iOS Safari keyboard opens on the same tap
     const pg = pe.pdfPage;
     if (pg && pg.commonObjs.has(it.fontName)) { const f = pg.commonObjs.get(it.fontName); name += ' ' + (f.name || '') + (f.bold ? ' bold' : '') + (f.italic ? ' italic' : '') + (f.isSerifFont ? ' serif' : '') + (f.isMonospace ? ' mono' : ''); }
   } catch (e) {}
@@ -809,7 +831,7 @@ async function replaceTextItem(pid, i) {
   const g = guessFont(name);
   const o = { type: 'text', text: it.str, font: g.font, size: Math.round(it.size * 10) / 10, color: col.fg, bold: g.bold, italic: g.italic, underline: false, align: 'left', bg: null, x: 0, y: 0, w: 10, autoW: true };
   const key = effKey(o), v = variantOf(o, key);
-  if (faces[key + '|' + v] && faces[key + '|' + v].status !== 'loaded') await ensureFace(key, v);
+  const needFace = faces[key + '|' + v] && faces[key + '|' + v].status !== 'loaded';
   o.x = it.x - PAD;
   o.y = it.base - PAD - baselineOffset(o, key, v);
   addObj(pid, { type: 'rect', role: 'whiteout', ...cover, fill: col.bg, stroke: null, strokeW: 0, opacity: 1 }, { sel: false });
@@ -818,16 +840,25 @@ async function replaceTextItem(pid, i) {
   commit();
   setTool('select', true);
   enterEdit(o);
+  if (needFace) ensureFace(key, v).then(() => {
+    o.y = it.base - PAD - baselineOffset(o, key, v);
+    const el = document.querySelector(`.obj[data-id="${o.id}"]`);
+    if (el) styleObj(el, o);
+  });
   toast('Old text covered. Type the new text.');
 }
 
 /* ---------------- images ---------------- */
 let pendingImage = null;
 async function addImageFile(file, at) {
-  if (!file || !file.type.startsWith('image/')) { toast('Please choose an image (PNG or JPG)'); return; }
+  const isImg = file && (file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|heic|heif|bmp)$/i.test(file.name || ''));
+  if (!isImg) { toast('Please choose an image (PNG or JPG)'); return; }
   busy(true, 'Adding image…');
   try {
-    let bytes = new Uint8Array(await file.arrayBuffer()); let mime = file.type === 'image/jpg' ? 'image/jpeg' : file.type;
+    let bytes = new Uint8Array(await file.arrayBuffer());
+    let mime = file.type === 'image/jpg' ? 'image/jpeg' : file.type;
+    if (!mime && /\.png$/i.test(file.name || '')) mime = 'image/png';
+    else if (!mime && /\.jpe?g$/i.test(file.name || '')) mime = 'image/jpeg';
     const url0 = URL.createObjectURL(file);
     const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('Your browser cannot read this image format. Try a PNG or JPG.')); i.src = url0; });
     let w = img.naturalWidth, h = img.naturalHeight;
@@ -1088,16 +1119,31 @@ async function exportBlob(label) {
 async function download() {
   const r = await exportBlob(); if (!r) return;
   const url = URL.createObjectURL(r.blob);
-  const a = document.createElement('a'); a.href = url; a.download = outName(); document.body.append(a); a.click(); a.remove();
+  const a = document.createElement('a'); a.href = url; a.download = outName(); document.body.append(a); a.click();
+  setTimeout(() => a.remove(), 1000);
   setTimeout(() => URL.revokeObjectURL(url), 60000);
   S.dirty = false;
   toast('Downloaded ' + outName());
 }
+let pendingShare = null;
 async function share() {
+  if (pendingShare) {
+    const { file, url } = pendingShare; pendingShare = null;
+    try { await navigator.share({ files: [file], title: outName() }); URL.revokeObjectURL(url); S.dirty = false; return; }
+    catch (e) { URL.revokeObjectURL(url); if (e.name === 'AbortError') return; }
+  }
   const r = await exportBlob(); if (!r) return;
   const file = new File([r.blob], outName(), { type: 'application/pdf' });
   try { await navigator.share({ files: [file], title: outName() }); S.dirty = false; }
-  catch (e) { if (e.name !== 'AbortError') toast('Sharing is not available here. Use Download instead.'); }
+  catch (e) {
+    if (e.name === 'AbortError') return;
+    if (e.name === 'NotAllowedError') {
+      pendingShare = { file, url: URL.createObjectURL(r.blob) };
+      toast('PDF ready — tap Share again to open the share sheet.', 4500);
+      return;
+    }
+    toast('Sharing is not available here. Use Download instead.');
+  }
 }
 function canIframePrint() {
   const ua = navigator.userAgent;
@@ -1133,8 +1179,11 @@ async function printViaImages(bytes) { // phones and Safari: print crisp page pi
     await Promise.all($$('img', area).map(im => (im.decode ? im.decode().catch(() => {}) : null)));
     doc.destroy();
     busy(false);
-    const clean = () => { area.innerHTML = ''; window.removeEventListener('afterprint', clean); };
-    window.addEventListener('afterprint', clean);
+    clearTimeout(printViaImages._t);
+    const isSafariLike = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent)) || (/Safari/i.test(navigator.userAgent) && !/Chrome|CriOS|FxiOS|Edg/i.test(navigator.userAgent));
+    const clean = () => { area.innerHTML = ''; window.removeEventListener('afterprint', clean); clearTimeout(printViaImages._t); };
+    if (!isSafariLike) window.addEventListener('afterprint', clean);
+    printViaImages._t = setTimeout(clean, 60000);
     setTimeout(() => window.print(), 60);
   } catch (e) { busy(false); toast('Printing failed: ' + (e.message || e), 4500); }
 }
@@ -1214,7 +1263,13 @@ function bind() {
   viewer.addEventListener('wheel', e => { if (e.ctrlKey || e.metaKey) { e.preventDefault(); setZoom(S.zoom * Math.exp(-e.deltaY * 0.0025), e.clientX, e.clientY); } }, { passive: false });
   viewer.addEventListener('scroll', () => { clearTimeout(viewer._t); viewer._t = setTimeout(updatePageInd, 80); }, { passive: true });
   let pinch = null; // two-finger zoom on phones
-  viewer.addEventListener('touchstart', e => { if (e.touches.length === 2) { const [a, b] = e.touches; pinch = { d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), z: S.zoom }; } }, { passive: true });
+  viewer.addEventListener('touchstart', e => {
+    if (e.touches.length === 2) {
+      if (cancelPointer) cancelPointer();
+      const [a, b] = e.touches;
+      pinch = { d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), z: S.zoom };
+    }
+  }, { passive: true });
   viewer.addEventListener('touchmove', e => {
     if (pinch && e.touches.length === 2) { e.preventDefault(); const [a, b] = e.touches; const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); setZoom(pinch.z * d / pinch.d, (a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2); }
   }, { passive: false });
@@ -1227,7 +1282,7 @@ function bind() {
   window.addEventListener('drop', e => {
     e.preventDefault(); dragDepth = 0; $('#dropOverlay').hidden = true; $('#dropzone').classList.remove('over');
     const f = e.dataTransfer?.files?.[0]; if (!f) return;
-    if (f.type.startsWith('image/') && S.base) {
+    if ((f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|heic|heif|bmp)$/i.test(f.name || '')) && S.base) {
       const layer = document.elementsFromPoint(e.clientX, e.clientY).find(x => x.classList?.contains('layer'));
       const at = layer ? { pid: layer.dataset.id, ...toPt(e, layer) } : null;
       addImageFile(f, at);
@@ -1257,7 +1312,14 @@ function bind() {
   });
   window.addEventListener('beforeunload', e => { if (S.dirty) { e.preventDefault(); e.returnValue = ''; } });
   let rw = window.innerWidth;
-  window.addEventListener('resize', () => { if (!S.base || Math.abs(window.innerWidth - rw) < 40) return; rw = window.innerWidth; clearTimeout(bind._r); bind._r = setTimeout(() => setZoom(fitZoom()), 200); });
+  const onResize = () => { if (!S.base || Math.abs(window.innerWidth - rw) < 40) return; rw = window.innerWidth; clearTimeout(bind._r); bind._r = setTimeout(() => setZoom(fitZoom()), 200); };
+  window.addEventListener('resize', onResize);
+  window.addEventListener('orientationchange', () => { if (!S.base) return; clearTimeout(bind._r); bind._r = setTimeout(() => { rw = window.innerWidth; setZoom(fitZoom()); }, 250); });
+  if (window.visualViewport) {
+    const onVv = () => { if (S.editing) keepEditingVisible(); };
+    window.visualViewport.addEventListener('resize', onVv);
+    window.visualViewport.addEventListener('scroll', onVv);
+  }
   // share button where the phone supports sharing files (WhatsApp, mail…)
   try { if (navigator.canShare && navigator.canShare({ files: [new File([new Uint8Array([37])], 'x.pdf', { type: 'application/pdf' })] })) $('#btnShare').hidden = false; } catch (e) {}
 }
