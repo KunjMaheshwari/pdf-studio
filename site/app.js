@@ -234,7 +234,8 @@ function restore(s) {
   const pagesChanged = JSON.stringify(S.pages) !== JSON.stringify(st.pages);
   S.pages = st.pages; S.objects = st.objects; S.sel = null; S.editing = null;
   if (pagesChanged) { buildPages(); buildThumbs(); } else renderAllObjects();
-  if (S.tool === 'edittext') for (const [id, pe] of pageEls) { pe.tbuilt = false; buildTextItems(id); } // undo/redo may uncover or cover text lines
+  // undo/redo may uncover or cover text lines: always invalidate the text layer, so switching to Edit text later rebuilds it too
+  for (const [id, pe] of pageEls) { pe.tbuilt = false; if (S.tool === 'edittext') buildTextItems(id); }
   renderProps(); updateUndo();
 }
 function undo() { finishEdit(); if (H.idx <= 0) return; H.idx--; restore(H.stack[H.idx]); }
@@ -265,17 +266,22 @@ async function openBytes(bytes, name) {
     const p = prompt(reason === 2 ? 'Wrong password. Try again:' : 'This PDF is password protected. Enter its password:');
     if (p === null) task.destroy(); else cb(p);
   };
-  const pdf = await task.promise; // if this throws (bad file, cancelled password), the current document stays usable
+  const pdf = await task.promise;
+  // Read every page before touching the editor state. If anything fails here (bad file, cancelled password,
+  // a damaged page), the document that is currently open stays exactly as it was.
+  const pages = [];
+  try {
+    for (let i = 0; i < pdf.numPages; i++) {
+      const pg = await pdf.getPage(i + 1);
+      const view = pg.view.slice(), rot = pg.rotate || 0;
+      const [w, h] = sizeFromView(view, rot);
+      pages.push({ id: 'p' + uid(), src: i, view, rot, w, h });
+    }
+  } catch (e) { try { await pdf.destroy(); } catch (er) {} throw e; }
   const oldPdf = S.pdf;
   textCache.clear();
   S.pdf = pdf; S.base = bytes; S.fileName = name || 'document.pdf';
-  S.pages = []; S.objects = {}; S.images = {}; S.sel = null; S.editing = null;
-  for (let i = 0; i < pdf.numPages; i++) {
-    const pg = await pdf.getPage(i + 1);
-    const view = pg.view.slice(), rot = pg.rotate || 0;
-    const [w, h] = sizeFromView(view, rot);
-    S.pages.push({ id: 'p' + uid(), src: i, view, rot, w, h });
-  }
+  S.pages = pages; S.objects = {}; S.images = {}; S.sel = null; S.editing = null;
   H.stack = []; H.idx = -1; commit(); S.dirty = false;
   document.body.classList.remove('no-doc');
   $('#landing').hidden = true; $('#editor').hidden = false;

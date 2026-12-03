@@ -121,7 +121,7 @@ test('open-source files are present', () => {
 
 /* regression tests for editor bugs (extract functions from app.js and run them; the editor itself needs a browser) */
 function extractFn(name) {
-  const m = js.match(new RegExp(`function ${name}\\([\\s\\S]*?\\n\\}\\n`));
+  const m = js.match(new RegExp(`(?:async )?function ${name}\\([\\s\\S]*?\\n\\}\\n`));
   assert.ok(m, 'cannot find ' + name);
   return m[0];
 }
@@ -134,15 +134,53 @@ test('winAnsiOK: tabs and CR are normalised by wrapText, so they must not force 
   assert.ok(!winAnsiOK('\u20b9500'));      // rupee still needs the Lato fallback
   assert.ok(!winAnsiOK('\u0939\u093f\u0928\u094d\u0926\u0940'));
 });
-test('openBytes keeps the current document until the new one has opened', () => {
-  const fn = extractFn('openBytes').replace(/^async function openBytes[\s\S]*?\n/, '');
-  const load = fn.indexOf('await task.promise');
-  const destroy = fn.indexOf('.destroy()', load);
-  assert.ok(load > 0 && destroy > load, 'old PDF must only be destroyed after the new one loads');
-  assert.ok(!fn.slice(0, load).includes('S.pdf.destroy'), 'S.pdf.destroy before the new PDF loads breaks the open document if opening fails');
+// run an app.js function against stubbed globals
+function loadFn(name, scope) {
+  const keys = Object.keys(scope);
+  return new Function(...keys, `${extractFn(name)}\nreturn ${name};`)(...keys.map(k => scope[k]));
+}
+const flush = () => new Promise(r => setImmediate(r));
+
+test('openBytes: a PDF that fails while its pages are read leaves the open document untouched', async () => {
+  const mk = (failOn) => ({ numPages: 3, destroyed: false, async destroy() { this.destroyed = true; },
+    async getPage(n) { if (n === failOn) throw new Error('bad page ' + n); return { view: [0, 0, 100, 200], rotate: 0 }; } });
+  const oldPdf = mk(0), badPdf = mk(2), goodPdf = mk(0);
+  const S = { pdf: oldPdf, base: 'old', fileName: 'old.pdf', pages: ['old-page'], objects: { a: [1] }, images: {}, dirty: true };
+  let next = badPdf, committed = 0;
+  const el = { hidden: false, textContent: '', title: '', scrollTop: 0 };
+  const scope = { S, workerReady: Promise.resolve(), pdfjsLib: { getDocument: () => ({ promise: Promise.resolve(next) }) }, DOC_OPTS: () => ({}),
+    prompt() {}, textCache: new Map([['k', 1]]), sizeFromView: (v) => [v[2] - v[0], v[3] - v[1]], uid: () => 'x', H: { stack: [], idx: -1 },
+    commit: () => { committed++; }, document: { body: { classList: { remove() {} } } }, $: () => el, fitZoom: () => 1, buildPages() {}, buildThumbs() {},
+    setTool() {}, renderProps() {}, toast() {} };
+  const openBytes = loadFn('openBytes', scope);
+  await assert.rejects(() => openBytes(new Uint8Array(1), 'bad.pdf'), /bad page 2/);
+  assert.equal(S.pdf, oldPdf); assert.equal(S.base, 'old'); assert.deepEqual(S.pages, ['old-page']); assert.deepEqual(S.objects, { a: [1] });
+  assert.equal(oldPdf.destroyed, false, 'current document must not be destroyed'); assert.equal(badPdf.destroyed, true, 'the failed new document is cleaned up');
+  assert.equal(scope.textCache.size, 1); assert.equal(committed, 0);
+  next = goodPdf; await openBytes(new Uint8Array(1), 'good.pdf'); // success path swaps and then cleans up the old one
+  assert.equal(S.pdf, goodPdf); assert.equal(S.pages.length, 3); assert.equal(oldPdf.destroyed, true); assert.equal(S.fileName, 'good.pdf');
 });
-test('Edit text items covered by an edit stay hidden, and undo/redo rebuild the tappable lines', () => {
-  assert.match(js, /fromItem: i/);
-  assert.match(js, /replaced\.has\(i\)/);
-  assert.match(extractFn('restore'), /S\.tool === 'edittext'[\s\S]*buildTextItems/);
+
+test('restore: undo/redo invalidate the text layer whichever tool is active', () => {
+  const built = [], pe = { tbuilt: true };
+  const S = { pages: [], objects: {}, sel: 'x', editing: null, tool: 'select' };
+  const restore = loadFn('restore', { S, pageEls: new Map([['p1', pe]]), buildPages() {}, buildThumbs() {}, renderAllObjects() {}, renderProps() {}, updateUndo() {}, buildTextItems: id => built.push(id) });
+  const snap = JSON.stringify({ pages: [], objects: {} });
+  restore(snap);   // user replaced a line (tool went back to Select), then pressed undo
+  assert.equal(pe.tbuilt, false, 'switching to Edit text later must rebuild the lines'); assert.deepEqual(built, []);
+  S.tool = 'edittext'; pe.tbuilt = true; restore(snap);
+  assert.deepEqual(built, ['p1']);
+});
+
+test('buildTextItems: lines covered by an edit stay hidden, restored lines come back', async () => {
+  const items = [{ str: 'Hello', transform: [12, 0, 0, 12, 10, 100], width: 30, fontName: 'f' }, { str: 'World', transform: [12, 0, 0, 12, 10, 140], width: 30, fontName: 'f' }];
+  const pe = { tlayer: { kids: [], set innerHTML(_) { this.kids = []; }, append(d) { this.kids.push(d); } }, items: [], tbuilt: false };
+  const S = { objects: { p1: [{ type: 'rect', fromItem: 0 }] } };
+  const buildTextItems = loadFn('buildTextItems', { S, pageEls: new Map([['p1', pe]]), pageById: () => ({ src: 0, view: [0, 0, 100, 200], rot: 0 }),
+    getText: async () => ({ items, styles: { f: {} } }), vpTransform: () => [1, 0, 0, 1, 0, 0], pdfjsLib: { Util: { transform: (T, m) => m } },
+    clamp: (v, a, b) => Math.max(a, Math.min(b, v)), document: { createElement: () => ({ style: {}, dataset: {} }) } });
+  await buildTextItems('p1'); await flush();
+  assert.deepEqual(pe.tlayer.kids.map(k => k.dataset.i), [1], 'line 0 is covered by an edit and stays hidden');
+  S.objects.p1 = []; pe.tbuilt = false; await buildTextItems('p1'); await flush(); // after undo the covering edit is gone
+  assert.deepEqual(pe.tlayer.kids.map(k => k.dataset.i), [0, 1], 'tappable lines are back');
 });
