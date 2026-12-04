@@ -56,12 +56,16 @@ const ICON = {
 };
 
 /* ---------------- fonts ---------------- */
+const NOTO_DEV_BASE = 'https://cdn.jsdelivr.net/npm/@fontsource/noto-sans-devanagari@5.1.0/files/';
+const NOTO_TAM_BASE = 'https://cdn.jsdelivr.net/gh/notofonts/noto-fonts@ffebf8c1ee449e544955a7e813c54f9b73848eac/hinted/ttf/';
 const FONTS = {
   Helvetica: { label: 'Helvetica (sans)', std: { r: 'Helvetica', b: 'Helvetica-Bold', i: 'Helvetica-Oblique', bi: 'Helvetica-BoldOblique' }, web: 'arimo', css: 'Arial, Helvetica, sans-serif', m: [0.905, 0.212] },
   Times: { label: 'Times (serif)', std: { r: 'Times-Roman', b: 'Times-Bold', i: 'Times-Italic', bi: 'Times-BoldItalic' }, web: 'tinos', css: '"Times New Roman", Times, serif', m: [0.891, 0.216] },
   Courier: { label: 'Courier (mono)', std: { r: 'Courier', b: 'Courier-Bold', i: 'Courier-Oblique', bi: 'Courier-BoldOblique' }, web: 'cousine', css: '"Courier New", Courier, monospace', m: [0.833, 0.3] },
   Poppins: { label: 'Poppins', files: { r: 'Poppins-Regular.ttf', b: 'Poppins-Bold.ttf', i: 'Poppins-Italic.ttf', bi: 'Poppins-BoldItalic.ttf' }, css: 'sans-serif', m: [1.05, 0.35] },
   Lato: { label: 'Lato', files: { r: 'https://cdn.jsdelivr.net/gh/google/fonts@6c1dbe27dcf7d817d4b62cec033ba77fa8e2a5ec/ofl/lato/Lato-Regular.ttf', b: 'https://cdn.jsdelivr.net/gh/google/fonts@6c1dbe27dcf7d817d4b62cec033ba77fa8e2a5ec/ofl/lato/Lato-Bold.ttf', i: 'https://cdn.jsdelivr.net/gh/google/fonts@6c1dbe27dcf7d817d4b62cec033ba77fa8e2a5ec/ofl/lato/Lato-Italic.ttf', bi: 'https://cdn.jsdelivr.net/gh/google/fonts@6c1dbe27dcf7d817d4b62cec033ba77fa8e2a5ec/ofl/lato/Lato-BoldItalic.ttf' }, css: 'sans-serif', m: [0.987, 0.213] },
+  'Noto Sans Devanagari': { label: 'Noto Sans Devanagari (हिन्दी)', files: { r: NOTO_DEV_BASE + 'noto-sans-devanagari-devanagari-400-normal.woff', b: NOTO_DEV_BASE + 'noto-sans-devanagari-devanagari-700-normal.woff' }, css: 'sans-serif', m: [0.896, 0.408] },
+  'Noto Sans Tamil': { label: 'Noto Sans Tamil (தமிழ்)', files: { r: NOTO_TAM_BASE + 'NotoSansTamil/NotoSansTamil-Regular.ttf', b: NOTO_TAM_BASE + 'NotoSansTamil/NotoSansTamil-Bold.ttf' }, css: 'sans-serif', m: [0.87, 0.37] },
   'Great Vibes': { label: 'Great Vibes (signature)', files: { r: 'https://cdn.jsdelivr.net/gh/google/fonts@6c1dbe27dcf7d817d4b62cec033ba77fa8e2a5ec/ofl/greatvibes/GreatVibes-Regular.ttf' }, css: 'cursive', m: [0.9, 0.4] },
   Pacifico: { label: 'Pacifico (fun)', files: { r: 'https://cdn.jsdelivr.net/gh/google/fonts@6c1dbe27dcf7d817d4b62cec033ba77fa8e2a5ec/ofl/pacifico/Pacifico-Regular.ttf' }, css: 'cursive', m: [1.3, 0.45] },
 };
@@ -106,8 +110,59 @@ function winAnsiOK(t) {
   }
   return true;
 }
-// Standard PDF fonts only cover Western characters; switch to Lato (which has ₹ and more) when needed.
-const effKey = o => (FONTS[o.font]?.std && !winAnsiOK(o.text || '')) ? 'Lato' : (FONTS[o.font] ? o.font : 'Helvetica');
+const RE_DEV = /[\u0900-\u097F]/;
+const RE_TAM = /[\u0B80-\u0BFF]/;
+const hasIndic = t => RE_DEV.test(t) || RE_TAM.test(t);
+// Standard PDF fonts only cover Western characters; switch to Noto Sans Devanagari/Tamil for Indic scripts, or Lato (which has ₹ and more) for other non-WinAnsi text.
+const effKey = o => {
+  const t = o.text || '';
+  const k = FONTS[o.font] ? o.font : 'Helvetica';
+  if (RE_DEV.test(t) && k !== 'Noto Sans Devanagari') return 'Noto Sans Devanagari';
+  if (RE_TAM.test(t) && k !== 'Noto Sans Tamil') return 'Noto Sans Tamil';
+  return (FONTS[k].std && !winAnsiOK(t)) ? 'Lato' : k;
+};
+function nonIndicKey(text, font) {
+  const k = (FONTS[font] && font !== 'Noto Sans Devanagari' && font !== 'Noto Sans Tamil') ? font : 'Helvetica';
+  return (FONTS[k].std && !winAnsiOK(text)) ? 'Lato' : k;
+}
+function charScript(ch) {
+  const c = ch.codePointAt(0);
+  if (c >= 0x0900 && c <= 0x097F) return 'Noto Sans Devanagari';
+  if (c >= 0x0B80 && c <= 0x0BFF) return 'Noto Sans Tamil';
+  if (c === 0x20 || c === 0x09 || c === 0x200C || c === 0x200D || (c >= 0x30 && c <= 0x39) || '.,!?;:\'"()-/+'.includes(ch)) return 'neutral';
+  return 'other';
+}
+// Split mixed-script lines into per-font runs so Noto Indic fonts don't see Latin (.notdef) and fontkit shapes each Indic run in isolation.
+function segmentRuns(str, o) {
+  if (!hasIndic(str)) {
+    const k = (o.font === 'Noto Sans Devanagari' || o.font === 'Noto Sans Tamil') ? nonIndicKey(str, o.font) : effKey({ ...o, text: str });
+    return [{ text: str, key: k }];
+  }
+  const hasDev = RE_DEV.test(str), hasTam = RE_TAM.test(str);
+  const raw = [];
+  let hasOther = false;
+  for (const ch of str) {
+    const s = charScript(ch);
+    if (s === 'other') hasOther = true;
+    if (raw.length && raw[raw.length - 1].s === s) raw[raw.length - 1].text += ch;
+    else raw.push({ s, text: ch });
+  }
+  if (!hasOther && !(hasDev && hasTam)) return [{ text: str, key: hasDev ? 'Noto Sans Devanagari' : 'Noto Sans Tamil' }];
+  const merged = [];
+  for (let i = 0; i < raw.length; i++) {
+    const cur = raw[i];
+    if (cur.s === 'neutral') {
+      if (merged.length) merged[merged.length - 1].text += cur.text;
+      else if (i + 1 < raw.length) raw[i + 1].text = cur.text + raw[i + 1].text;
+      else merged.push({ s: 'other', text: cur.text });
+    } else if (merged.length && merged[merged.length - 1].s === cur.s) {
+      merged[merged.length - 1].text += cur.text;
+    } else {
+      merged.push({ s: cur.s, text: cur.text });
+    }
+  }
+  return merged.map(r => ({ text: r.text, key: r.s === 'other' ? nonIndicKey(r.text, o.font) : r.s }));
+}
 
 let stdMetrics = null; // pdf-lib standard fonts, for exact widths
 async function initStdMetrics() {
@@ -146,10 +201,31 @@ function baselineOffset(o, key, v) { // from the top of a line box to its baseli
   const [a, d] = fontMetrics(key, v);
   return (LH - (a + d)) / 2 * o.size + a * o.size;
 }
+function measureRunsWidth(str, o) {
+  return segmentRuns(str, o).reduce((sum, run) =>
+    sum + textWidth(run.text, run.key, variantOf(o, run.key), o.size), 0);
+}
+function graphemes(str) {
+  if (typeof Intl !== 'undefined' && Intl.Segmenter) {
+    return Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(str), s => s.segment);
+  }
+  const out = [];
+  let cur = '';
+  for (const ch of str) {
+    const c = ch.codePointAt(0);
+    const isJoin = /\p{M}/u.test(ch) || c === 0x200C || c === 0x200D;
+    const prevJoin = cur && (cur.endsWith('\u094D') || cur.endsWith('\u0BCD') || cur.endsWith('\u200D'));
+    if (cur && (isJoin || prevJoin)) cur += ch;
+    else { if (cur) out.push(cur); cur = ch; }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
 function wrapText(o) {
-  const key = effKey(o), v = variantOf(o, key), size = o.size;
+  const size = o.size;
   const maxW = Math.max(o.w - 2 * PAD, size * 0.8);
-  const W = s => textWidth(s, key, v, size);
+  // Measure each script with the same font runs used by buildPdf() during export.
+  const W = s => measureRunsWidth(s, o);
   const out = [];
   const paras = (o.text || '').replace(/\t/g, '    ').replace(/\r/g, '').split('\n');
   for (const para of paras) {
@@ -161,7 +237,7 @@ function wrapText(o) {
       if (/^\s+$/.test(tok)) { out.push(line); line = ''; continue; }
       if (line.trim()) { out.push(line.replace(/\s+$/, '')); line = ''; }
       if (W(tok) <= maxW) { line = tok; continue; }
-      for (const ch of tok) { if (line && W(line + ch) > maxW) { out.push(line); line = ch; } else line += ch; }
+      for (const ch of graphemes(tok)) { if (line && W(line + ch) > maxW) { out.push(line); line = ch; } else line += ch; }
     }
     out.push(line.replace(/\s+$/, ''));
   }
@@ -171,7 +247,7 @@ function fitTextHeight(o) {
   if (o.autoW) { // box grows with what is typed until the page edge, then wraps
     const key = effKey(o), v = variantOf(o, key);
     const lines = (o.text || '').replace(/\t/g, '    ').split('\n');
-    let w = Math.max(...lines.map(l => textWidth(l, key, v, o.size)), o.text ? 0 : textWidth('Type here', key, v, o.size));
+    let w = Math.max(...lines.map(l => measureRunsWidth(l, o)), o.text ? 0 : textWidth('Type here', key, v, o.size));
     w += 2 * PAD + Math.max(2, o.size * 0.3);
     const [, pid] = findObj(o.id); const p = pid ? pageById(pid) : null;
     const maxW = p ? Math.max(o.size * 2, p.w - Math.max(0, o.x) - 4) : w;
@@ -484,16 +560,35 @@ function styleObj(e, o) {
   if (o.type === 'text') {
     const key = effKey(o), v = variantOf(o, key);
     const c = e.querySelector('.tcontent');
+    c.classList.toggle('indic', hasIndic(o.text || ''));
     const [w, s] = VARIANT_CSS[v];
     Object.assign(c.style, { fontFamily: cssFamily(key), fontSize: o.size + 'px', fontWeight: w, fontStyle: s, color: o.color,
       lineHeight: (o.size * LH) + 'px', padding: PAD + 'px', textAlign: o.align, textDecoration: o.underline ? 'underline' : 'none',
       background: o.bg || 'transparent', whiteSpace: (S.editing === o.id && !o.autoW) ? 'pre-wrap' : 'pre' });
     if (S.editing !== o.id) {
       c.textContent = '';
-      if (o.text) for (const ln of wrapText(o)) { const d = document.createElement('div'); d.className = 'ln'; d.textContent = ln; c.append(d); }
+      if (o.text) for (const ln of wrapText(o)) {
+        const d = document.createElement('div'); d.className = 'ln';
+        const runs = ln ? segmentRuns(ln, o) : [];
+        if (runs.length > 1 || (runs.length === 1 && runs[0].key !== key)) {
+          for (const r of runs) {
+            const sp = document.createElement('span');
+            const rv = variantOf(o, r.key), [rw, rs] = VARIANT_CSS[rv];
+            if (hasIndic(r.text)) sp.className = 'indic';
+            Object.assign(sp.style, { fontFamily: cssFamily(r.key), fontWeight: rw, fontStyle: rs });
+            sp.textContent = r.text;
+            d.append(sp);
+          }
+        } else d.textContent = ln;
+        c.append(d);
+      }
     }
-    const face = faces[key + '|' + v];
-    if (face && face.status !== 'loaded') ensureFace(key, v).then(() => { if (e.isConnected) styleObj(e, o); });
+    const need = new Set([key + '|' + v]);
+    for (const r of segmentRuns(o.text || '', o)) need.add(r.key + '|' + variantOf(o, r.key));
+    for (const ck of need) {
+      const face = faces[ck];
+      if (face && face.status !== 'loaded') ensureFace(...ck.split('|')).then(() => { if (e.isConnected) styleObj(e, o); });
+    }
   } else if (o.type === 'rect') {
     Object.assign(e.style, { background: o.fill || 'transparent', border: o.stroke && o.strokeW ? `${o.strokeW}px solid ${o.stroke}` : 'none',
       opacity: o.opacity ?? 1, mixBlendMode: o.role === 'highlight' ? 'multiply' : 'normal' });
@@ -557,6 +652,7 @@ function enterEdit(o, cx, cy) {
     o.text = t.replace(/\u00a0/g, ' ');
     fitTextHeight(o); e.style.height = o.h + 'px'; e.style.width = o.w + 'px';
     c.style.fontFamily = cssFamily(effKey(o));
+    c.classList.toggle('indic', hasIndic(o.text));
   };
   c.onblur = () => setTimeout(() => {
     const a = document.activeElement;
@@ -804,6 +900,8 @@ function guessFont(name) {
   if (/courier|mono|consol/.test(n)) font = 'Courier';
   if (/poppins/.test(n)) font = 'Poppins';
   if (/lato/.test(n)) font = 'Lato';
+  if (/devanagari/.test(n)) font = 'Noto Sans Devanagari';
+  if (/tamil/.test(n)) font = 'Noto Sans Tamil';
   return { font, bold: /bold|black|heavy|semibold|demi/.test(n), italic: /italic|oblique/.test(n) };
 }
 async function replaceTextItem(pid, i) {
@@ -986,7 +1084,9 @@ function objAction(act, o) {
 /* ---------------- export: bake edits into a real PDF ---------------- */
 let fontkitPromise;
 function loadFontkit() {
-  fontkitPromise ||= loadScript('@pdf-lib/fontkit@1.1.1/dist/fontkit.umd.min.js', 'fontkit').catch(e => { fontkitPromise = null; throw e; });
+  fontkitPromise ||= loadScript('regenerator-runtime@0.14.1/runtime.js', 'regeneratorRuntime')
+    .then(() => loadScript('@pdf-lib/fontkit@1.1.1/dist/fontkit.umd.min.js', 'fontkit'))
+    .catch(e => { fontkitPromise = null; throw e; });
   return fontkitPromise;
 }
 const fontBytesCache = {};
@@ -1067,20 +1167,36 @@ async function buildPdf() {
       } else if (o.type === 'text') {
         if (!o.text || !o.text.trim()) continue;
         const key = effKey(o), v = variantOf(o, key);
-        await ensureFace(key, v);
+        const needFaces = new Map([[key + '|' + v, [key, v]]]);
+        for (const r of segmentRuns(o.text, o)) { const rv = variantOf(o, r.key); needFaces.set(r.key + '|' + rv, [r.key, rv]); }
+        await Promise.all([...needFaces.values()].map(([fk, fv]) => ensureFace(fk, fv)));
         fitTextHeight(o);
         if (o.bg) pg.drawRectangle({ ...at(o.x, o.y + o.h), width: o.w, height: o.h, rotate: R, color: hexToRgb(o.bg) });
         const font = await getFont(key, v);
         const lines = wrapText(o); const L = o.size * LH; const inner = o.w - 2 * PAD;
         const bo = baselineOffset(o, key, v); const color = hexToRgb(o.color);
-        lines.forEach((ln, li) => {
-          if (!ln) return;
-          const lw = font.widthOfTextAtSize(ln, o.size);
+        for (let li = 0; li < lines.length; li++) {
+          const ln = lines[li];
+          if (!ln) continue;
+          const runs = segmentRuns(ln, o);
+          const parts = [];
+          let lw = 0;
+          for (const r of runs) {
+            const rv = variantOf(o, r.key);
+            const rf = r.key === key && rv === v ? font : await getFont(r.key, rv);
+            const rw = rf.widthOfTextAtSize(r.text, o.size);
+            parts.push({ text: r.text, font: rf, w: rw });
+            lw += rw;
+          }
           const dx = o.align === 'center' ? (inner - lw) / 2 : o.align === 'right' ? inner - lw : 0;
-          const x = o.x + PAD + dx, y = o.y + PAD + li * L + bo;
-          pg.drawText(ln, { ...at(x, y), size: o.size, font, color, rotate: R });
-          if (o.underline) { const uy = y + o.size * 0.12; pg.drawLine({ start: at(x, uy), end: at(x + lw, uy), thickness: Math.max(0.5, o.size * 0.06), color }); }
-        });
+          let rx = o.x + PAD + dx;
+          const y = o.y + PAD + li * L + bo;
+          for (const pt of parts) {
+            pg.drawText(pt.text, { ...at(rx, y), size: o.size, font: pt.font, color, rotate: R });
+            rx += pt.w;
+          }
+          if (o.underline) { const uy = y + o.size * 0.12; pg.drawLine({ start: at(o.x + PAD + dx, uy), end: at(o.x + PAD + dx + lw, uy), thickness: Math.max(0.5, o.size * 0.06), color }); }
+        }
       }
     }
   }
@@ -1276,6 +1392,6 @@ function boot() {
   bind();
   libReady.then(initStdMetrics).catch(e => console.warn('metrics', e));
   for (const k of ['Helvetica', 'Times', 'Courier']) for (const v of ['r', 'b', 'i', 'bi']) ensureFace(k, v);
-  window.__pdfStudio = { S, buildPdf, openBytes, makeSample, setTool, setZoom, wrapText }; // handy for testing
+  window.__pdfStudio = { S, buildPdf, openBytes, makeSample, setTool, setZoom, wrapText, segmentRuns, measureRunsWidth, graphemes, effKey }; // handy for testing
 }
 boot();
