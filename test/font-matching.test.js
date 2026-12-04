@@ -6,11 +6,11 @@ const vm = require('node:vm');
 
 function loadApp() {
   const code = fs.readFileSync(path.join(__dirname, '..', 'site', 'app.js'), 'utf8')
-    .replace(/\bimport\(([^)]+)\)/g, 'Promise.resolve({ GlobalWorkerOptions: {} })');
+    .replace(/\bimport\(([^)]+)\)/g, 'Promise.resolve(window.pdfjsLib)');
   const noop = () => {};
   const mkEl = () => ({
     style: {},
-    classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
+    classList: { add: noop, remove: noop, toggle: noop, contains: () => false, forEach: noop },
     dataset: {},
     addEventListener: noop,
     querySelector: () => null,
@@ -29,6 +29,7 @@ function loadApp() {
   const document = {
     body: mkEl(),
     head: mkEl(),
+    documentElement: { style: { setProperty: noop } },
     fonts: new Set(),
     createElement: () => mkEl(),
     querySelector: () => mkEl(),
@@ -57,6 +58,8 @@ function loadApp() {
     matchMedia: () => ({ matches: false }),
     addEventListener: noop,
     PDFLib: pdfLibProxy,
+    pdfjsLib: { GlobalWorkerOptions: {} },
+    regeneratorRuntime: {},
     fontkit: { mock: true },
     FontFace: class FontFace {
       constructor(family, source, desc) {
@@ -82,6 +85,7 @@ function loadApp() {
     URL: { createObjectURL: () => 'blob:mock', revokeObjectURL: noop },
     Blob,
     File: class File {},
+    IntersectionObserver: class { observe() {} disconnect() {} },
     Uint8Array,
     ArrayBuffer,
     Set,
@@ -132,6 +136,8 @@ test('guessFont matches sans, serif, mono, Poppins, Lato, and script families', 
   assert.equal(api.guessFont('GreatVibes-Regular').font, 'Great Vibes');
   assert.equal(api.guessFont('BrushScriptMT').font, 'Great Vibes');
   assert.equal(api.guessFont('Pacifico-Regular').font, 'Pacifico');
+  assert.equal(api.guessFont('ABCDEF+NotoSansDevanagari-Bold').font, 'Noto Sans Devanagari');
+  assert.equal(api.guessFont('XYZQWE+NotoSansTamil-Regular').font, 'Noto Sans Tamil');
 });
 
 test('guessFont detects weight and style tokens without false positives', () => {
@@ -169,6 +175,9 @@ test('shouldUseOrigFont and fontCoversText handle fallback conditions', () => {
   // User toggles bold/italic -> fallback wins
   assert.equal(api.shouldUseOrigFont({ ...baseObj, bold: true }), false);
   assert.equal(api.shouldUseOrigFont({ ...baseObj, italic: true }), false);
+  // Indic text must not bypass Indic-script routing
+  assert.equal(api.shouldUseOrigFont({ ...baseObj, text: 'Hello नमस्ते' }), false);
+  assert.equal(api.shouldUseOrigFont({ ...baseObj, text: 'தமிழ் வணக்கம்' }), false);
 
   const subsetFont = {
     getCharacterSet: () => [72, 101, 108, 111], // 'H', 'e', 'l', 'o'
@@ -231,4 +240,35 @@ test('buildPdf falls back to matched FONTS font when subsetted font lacks glyphs
     { txt: 'AB', tag: 'orig-subset' },
     { txt: 'XYZ', tag: 'std-helvetica' },
   ]);
+});
+
+test('openBytes clears stale embeddedFonts on new PDF and preserves them if opening fails', async () => {
+  const { api: a, sandbox: sb } = loadApp();
+  const face = new sb.window.FontFace('pe-orig-Old', new Uint8Array([0, 1, 0, 0]));
+  sb.document.fonts.add(face);
+  a.S.embeddedFonts = { Old_f1: { bytes: new Uint8Array([0, 1, 0, 0]), name: 'Old', face } };
+
+  // Failed open (bad page) must preserve existing embeddedFonts
+  sb.window.pdfjsLib.getDocument = () => ({
+    promise: Promise.resolve({
+      numPages: 1,
+      destroy: async () => {},
+      getPage: async () => { throw new Error('corrupt page'); },
+    }),
+  });
+  await assert.rejects(() => a.openBytes(new Uint8Array([37]), 'bad.pdf'), /corrupt page/);
+  assert.ok(a.S.embeddedFonts.Old_f1, 'failed open must keep existing embeddedFonts');
+  assert.ok(sb.document.fonts.has(face), 'failed open must keep existing FontFace');
+
+  // Successful open must clear stale embeddedFonts and delete old FontFace
+  sb.window.pdfjsLib.getDocument = () => ({
+    promise: Promise.resolve({
+      numPages: 1,
+      destroy: async () => {},
+      getPage: async () => ({ view: [0, 0, 612, 792], rotate: 0 }),
+    }),
+  });
+  await a.openBytes(new Uint8Array([37]), 'good.pdf');
+  assert.deepEqual(a.S.embeddedFonts, {}, 'successful open must clear stale embeddedFonts');
+  assert.equal(sb.document.fonts.has(face), false, 'successful open must delete old FontFace');
 });

@@ -78,6 +78,7 @@ body.tool-image .layer{cursor:copy}
 .obj.rect{}
 .obj svg.draw{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none}
 .tcontent{white-space:pre;overflow:visible;cursor:inherit;outline:none;min-height:100%;text-rendering:geometricPrecision;font-kerning:none;font-variant-ligatures:none;-webkit-font-smoothing:antialiased}
+.tcontent.indic{font-kerning:normal;font-variant-ligatures:normal}
 .tcontent .ln{min-height:1em}
 .obj.editing .tcontent{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text;cursor:text}
 .tcontent:empty::before{content:"Type here";color:#94a3b8}
